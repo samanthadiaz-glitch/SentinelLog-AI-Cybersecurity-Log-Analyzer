@@ -3,44 +3,66 @@ import { NextResponse } from "next/server";
 
 export const runtime = "nodejs";
 
-type ListingRequest = {
-  marketplace: string;
-  category: string;
-  itemName: string;
-  brand: string;
-  condition: string;
-  details: string;
-  flaws: string;
-  targetBuyer: string;
-  zipCode: string;
-  tone: string;
-  images: string[];
+type AnalyzeRequest = {
+  logs?: string;
+  fileName?: string;
+  environment?: string;
 };
 
-const listingSchema = {
+const severityEnum = ["Critical", "High", "Medium", "Low", "Informational"] as const;
+
+const analysisSchema = {
   type: "object",
   additionalProperties: false,
   required: [
-    "title",
-    "description",
-    "priceRange",
-    "shippingNotes",
-    "tags",
-    "itemSpecifics",
-    "photoChecklist",
-    "platformTips",
-    "safetyNotes"
+    "executiveSummary",
+    "riskLevel",
+    "suspiciousActivity",
+    "notablePatterns",
+    "trafficStats",
+    "timeline",
+    "immediateActions",
+    "followUpQuestions"
   ],
   properties: {
-    title: { type: "string" },
-    description: { type: "string" },
-    priceRange: { type: "string" },
-    shippingNotes: { type: "string" },
-    tags: {
+    executiveSummary: { type: "string" },
+    riskLevel: { type: "string", enum: severityEnum },
+    suspiciousActivity: {
       type: "array",
-      items: { type: "string" }
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "type",
+          "severity",
+          "confidence",
+          "plainEnglish",
+          "evidence",
+          "affectedAssets",
+          "recommendedActions"
+        ],
+        properties: {
+          type: {
+            type: "string",
+            enum: [
+              "Brute force attempts",
+              "Port scanning",
+              "Failed logins",
+              "Unusual traffic",
+              "Other suspicious activity"
+            ]
+          },
+          severity: { type: "string", enum: severityEnum },
+          confidence: { type: "number", minimum: 0, maximum: 100 },
+          plainEnglish: { type: "string" },
+          evidence: { type: "array", items: { type: "string" } },
+          affectedAssets: { type: "array", items: { type: "string" } },
+          recommendedActions: { type: "array", items: { type: "string" } }
+        }
+      }
     },
-    itemSpecifics: {
+    notablePatterns: { type: "array", items: { type: "string" } },
+    trafficStats: {
       type: "array",
       items: {
         type: "object",
@@ -52,39 +74,31 @@ const listingSchema = {
         }
       }
     },
-    photoChecklist: {
+    timeline: {
       type: "array",
-      items: { type: "string" }
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["time", "event", "severity"],
+        properties: {
+          time: { type: "string" },
+          event: { type: "string" },
+          severity: { type: "string", enum: severityEnum }
+        }
+      }
     },
-    platformTips: {
-      type: "array",
-      items: { type: "string" }
-    },
-    safetyNotes: {
-      type: "array",
-      items: { type: "string" }
-    }
+    immediateActions: { type: "array", items: { type: "string" } },
+    followUpQuestions: { type: "array", items: { type: "string" } }
   }
 } as const;
 
-function cleanString(value: unknown) {
-  return typeof value === "string" ? value.trim().slice(0, 4000) : "";
-}
-
-function cleanImages(images: unknown) {
-  if (!Array.isArray(images)) {
-    return [];
-  }
-
-  return images
-    .filter((image): image is string => typeof image === "string")
-    .filter((image) => image.startsWith("data:image/"))
-    .slice(0, 4);
+function cleanString(value: unknown, maxLength = 120000) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
 }
 
 function openAIErrorMessage(error: unknown) {
   if (!(error instanceof Error)) {
-    return "OpenAI could not generate the listing. Try again in a moment.";
+    return "OpenAI could not analyze these logs. Try again in a moment.";
   }
 
   const maybeStatus = "status" in error ? Number(error.status) : undefined;
@@ -99,10 +113,10 @@ function openAIErrorMessage(error: unknown) {
   }
 
   if (maybeStatus === 400) {
-    return "OpenAI could not process this listing request. Try fewer photos or shorter item notes.";
+    return "OpenAI could not process this log sample. Try a smaller file or remove binary data.";
   }
 
-  return "OpenAI could not generate the listing. Try again in a moment.";
+  return "OpenAI could not analyze these logs. Try again in a moment.";
 }
 
 export async function POST(request: Request) {
@@ -113,60 +127,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const body = (await request.json()) as Partial<ListingRequest>;
-  const payload: ListingRequest = {
-    marketplace: cleanString(body.marketplace) || "Facebook Marketplace",
-    category: cleanString(body.category),
-    itemName: cleanString(body.itemName),
-    brand: cleanString(body.brand),
-    condition: cleanString(body.condition) || "Good",
-    details: cleanString(body.details),
-    flaws: cleanString(body.flaws),
-    targetBuyer: cleanString(body.targetBuyer),
-    zipCode: cleanString(body.zipCode),
-    tone: cleanString(body.tone) || "clear and trustworthy",
-    images: cleanImages(body.images)
-  };
+  const body = (await request.json()) as AnalyzeRequest;
+  const logs = cleanString(body.logs);
+  const fileName = cleanString(body.fileName, 255) || "pasted logs";
+  const environment = cleanString(body.environment, 255) || "general firewall environment";
 
-  if (!payload.itemName && !payload.details && payload.images.length === 0) {
-    return NextResponse.json(
-      { error: "Add an item name, details, or at least one photo." },
-      { status: 400 }
-    );
+  if (!logs) {
+    return NextResponse.json({ error: "Upload or paste firewall logs before analyzing." }, { status: 400 });
   }
-
-  const content: Array<
-    | { type: "input_text"; text: string }
-    | { type: "input_image"; image_url: string; detail: "auto" }
-  > = [
-    {
-      type: "input_text",
-      text: `Create a marketplace listing package from these seller notes:
-Marketplace: ${payload.marketplace}
-Category: ${payload.category || "unspecified"}
-Item name: ${payload.itemName || "unspecified"}
-Brand/model: ${payload.brand || "unspecified"}
-Condition: ${payload.condition}
-Known flaws: ${payload.flaws || "none provided"}
-Target buyer: ${payload.targetBuyer || "local marketplace shoppers"}
-Seller ZIP or region: ${payload.zipCode || "unspecified"}
-Tone: ${payload.tone}
-Details: ${payload.details || "none provided"}
-
-Rules:
-- Do not invent exact specs, dimensions, authenticity, warranties, or original prices unless clearly supplied or visible.
-- Mention uncertainty plainly when useful.
-- Make the title searchable and marketplace-appropriate.
-- Keep the description honest, practical, and easy to skim.
-- Include price guidance as a range with reasoning, not a guaranteed valuation.
-- Tailor tips to the selected marketplace.`
-    },
-    ...payload.images.map((image) => ({
-      type: "input_image" as const,
-      image_url: image,
-      detail: "auto" as const
-    }))
-  ];
 
   try {
     const client = new OpenAI();
@@ -174,23 +142,41 @@ Rules:
       model: process.env.OPENAI_MODEL || "gpt-4.1-mini",
       input: [
         {
+          role: "system",
+          content:
+            "You are a defensive cybersecurity analyst. Explain firewall and authentication logs in plain English for a non-expert admin. Identify suspicious activity, cite evidence from the logs, and recommend defensive actions. Do not provide offensive instructions, exploit steps, or malware guidance."
+        },
+        {
           role: "user",
-          content
+          content: `Analyze these logs for brute force attempts, port scanning, failed logins, unusual traffic, and any other suspicious behavior.
+
+Environment: ${environment}
+File name: ${fileName}
+
+Rules:
+- Keep the executive summary understandable to a small business owner.
+- Use only evidence present in the logs. Do not invent IP reputation, geolocation, usernames, ports, or intent.
+- If evidence is weak, lower the confidence and say what additional logs would confirm it.
+- Include concrete defensive recommendations such as blocking source IPs, enforcing MFA, rate limiting, reviewing exposed services, and preserving logs.
+- Use short evidence strings copied or summarized from the log lines.
+
+Logs:
+${logs}`
         }
       ],
       text: {
         format: {
           type: "json_schema",
-          name: "marketplace_listing",
+          name: "cybersecurity_log_analysis",
           strict: true,
-          schema: listingSchema
+          schema: analysisSchema
         }
       }
     });
 
     const outputText = response.output_text;
     if (!outputText) {
-      return NextResponse.json({ error: "The model did not return a listing." }, { status: 502 });
+      return NextResponse.json({ error: "The model did not return an analysis." }, { status: 502 });
     }
 
     return NextResponse.json(JSON.parse(outputText));
